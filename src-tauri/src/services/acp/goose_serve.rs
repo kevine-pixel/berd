@@ -59,6 +59,9 @@ pub struct GooseServeProcess {
     process_record_dir: PathBuf,
     message_search_source: Option<PathBuf>,
     _child: Child,
+    /// Stops the child if this process dies without reaching the exit handler.
+    #[cfg(unix)]
+    _owner_death_watchdog: Option<super::owner_death_watchdog::OwnerDeathWatchdog>,
 }
 
 /// Global singleton — initialised once at app startup.
@@ -340,6 +343,19 @@ impl GooseServeProcess {
             ));
         }
 
+        // Armed before the readiness wait so a crash during startup cannot
+        // orphan the backend either.
+        #[cfg(unix)]
+        let owner_death_watchdog = pid.and_then(|pid| {
+            super::owner_death_watchdog::OwnerDeathWatchdog::arm(pid)
+                .inspect_err(|error| {
+                    log::warn!(
+                        "Failed to arm goose serve owner-death watchdog: {error}; a crashed app may leave pid {pid} running"
+                    );
+                })
+                .ok()
+        });
+
         spawn_log_reader(child.stdout.take(), "stdout");
         spawn_log_reader(child.stderr.take(), "stderr");
 
@@ -386,6 +402,8 @@ impl GooseServeProcess {
             process_record_dir,
             message_search_source,
             _child: child,
+            #[cfg(unix)]
+            _owner_death_watchdog: owner_death_watchdog,
         })
     }
 }
