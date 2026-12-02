@@ -30,6 +30,7 @@ pub(crate) mod kgoose;
 pub(crate) mod log_export;
 #[cfg_attr(not(feature = "block-feedback"), allow(dead_code))]
 pub(crate) mod log_redaction;
+pub(crate) mod managed_acp_patches;
 pub(crate) mod managed_acp_tools;
 pub(crate) mod managed_node;
 pub mod path_env;

@@ -571,6 +571,32 @@ async fn install_npm_tool(
         transaction.cleanup_staged();
         return Err(error);
     }
+    // Berd-carried fixes for the pinned bridge go onto the staged tree, so the
+    // live bridge is only ever the previous install or the fully patched new
+    // one. A patch that does not fit is reported and skipped: the unpatched
+    // bridge still runs, it just keeps the defect the patch was for.
+    match crate::services::managed_acp_patches::apply_bridge_patches(
+        tool.id,
+        tool.version,
+        &staged_entrypoint,
+    ) {
+        Ok(applied) => {
+            for name in applied {
+                on_line(&format!("Applied Berd patch {name} to {}", tool.package));
+            }
+        }
+        Err(error) => {
+            log::warn!(
+                "Berd patch for {}@{} was not applied: {error}",
+                tool.package,
+                tool.version
+            );
+            on_line(&format!(
+                "Skipped a Berd patch for {}: {error}",
+                tool.package
+            ));
+        }
+    }
     let version = tool.version.to_string();
     let live_entrypoint = npm_entrypoint(&install_dir, tool.package);
 
