@@ -40,11 +40,11 @@ pub(crate) struct BridgePatch {
 /// of it, so each session keeps two full sets of MCP server processes alive
 /// for as long as the bridge runs. Unsubscribing from the thread once the
 /// title turn settles lets the Codex app-server unload it and stop its
-/// servers (observed within about a minute). Still unfixed in 2.13.0.
+/// servers (observed within about a minute). Present in 1.10.0 and 2.13.0.
 const CODEX_ACP_RELEASE_TITLE_THREAD: BridgePatch = BridgePatch {
     name: "release-title-thread",
     tool_id: "codex-acp",
-    version: "1.10.0",
+    version: "2.13.0",
     replacements: &[
         Replacement {
             find: "    const turnResult = await this.client.runTurn({\n      threadId: epThread.id,\n",
@@ -122,9 +122,8 @@ pub(crate) fn apply_bridge_patches(
 mod tests {
     use super::*;
 
-    /// The title generator's body as it ships in codex-acp 1.10.0.
-    const CODEX_ACP_1_10_0_TITLE_GENERATOR: &str = r#"  async generateAndPersist(userPromptText) {
-    if (!userPromptText.trim()) return;
+    /// The title generator's body as it ships in codex-acp 2.13.0.
+    const CODEX_ACP_TITLE_GENERATOR: &str = r#"  async generateAndPersist(userPromptText) {
     const { thread: epThread } = await this.client.threadStart({
       cwd: this.cwd,
       ephemeral: true
@@ -136,19 +135,30 @@ mod tests {
         text: `${SYSTEM_PROMPT}
 
 User's first message:
-${userPromptText}`,
+${titleSource(userPromptText)}`,
         text_elements: []
       }],
       outputSchema: TITLE_OUTPUT_SCHEMA,
       model: TITLE_MODEL
     });
-    const title = extractTitle(turnResult.turn);
-    if (!title) return;
-    if (this.getSessionTitleSource() === "explicit") return;
-    await this.client.threadSetName({
-      threadId: this.mainThreadId,
-      name: title
-    });
+    const title = turnResult.turn.status === "completed" ? extractTitle(turnResult.turn) : null;
+    if (title === null) throw new Error("Codex returned no usable session title");
+    if (this.deferToExplicitTitle()) return;
+    let echo = null;
+    try {
+      const written = await this.serializeTitleWrite(title, async () => {
+        if (this.getSessionTitleSource() === "explicit") return false;
+        echo = new Promise((resolve) => {
+          this.renameEchoResolve = resolve;
+        });
+        await this.client.threadSetName({ threadId: this.mainThreadId, name: title });
+        return true;
+      });
+      if (!written) this.droppedForExplicitTitle = true;
+      if (echo !== null) await settledWithin(echo, RENAME_ECHO_TIMEOUT_MS);
+    } finally {
+      this.renameEchoResolve = null;
+    }
   }
 "#;
 
@@ -178,9 +188,9 @@ ${userPromptText}`,
 
     #[test]
     fn releases_the_title_thread_even_when_the_title_turn_fails() {
-        let (_dir, path) = entrypoint_with(CODEX_ACP_1_10_0_TITLE_GENERATOR);
+        let (_dir, path) = entrypoint_with(CODEX_ACP_TITLE_GENERATOR);
 
-        let applied = apply_bridge_patches("codex-acp", "1.10.0", &path).expect("patch applies");
+        let applied = apply_bridge_patches("codex-acp", "2.13.0", &path).expect("patch applies");
 
         assert_eq!(applied, vec!["release-title-thread"]);
         let patched = std::fs::read_to_string(&path).unwrap();
@@ -192,9 +202,7 @@ ${userPromptText}`,
         let unsubscribe_at = patched
             .find("await this.client.threadUnsubscribe({ threadId: epThread.id }).catch(() => {});")
             .expect("unsubscribe call");
-        let title_at = patched
-            .find("const title = extractTitle(turnResult.turn);")
-            .unwrap();
+        let title_at = patched.find("    const title = ").expect("title is read");
         assert!(try_at < run_at && run_at < finally_at && finally_at < unsubscribe_at);
         assert!(
             unsubscribe_at < title_at,
@@ -206,18 +214,18 @@ ${userPromptText}`,
 
     #[test]
     fn leaves_other_tools_and_versions_untouched() {
-        let (_dir, path) = entrypoint_with(CODEX_ACP_1_10_0_TITLE_GENERATOR);
+        let (_dir, path) = entrypoint_with(CODEX_ACP_TITLE_GENERATOR);
 
-        assert!(apply_bridge_patches("claude-acp", "1.10.0", &path)
+        assert!(apply_bridge_patches("claude-acp", "2.13.0", &path)
             .unwrap()
             .is_empty());
-        assert!(apply_bridge_patches("codex-acp", "1.10.1", &path)
+        assert!(apply_bridge_patches("codex-acp", "2.13.1", &path)
             .unwrap()
             .is_empty());
 
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            CODEX_ACP_1_10_0_TITLE_GENERATOR
+            CODEX_ACP_TITLE_GENERATOR
         );
     }
 
@@ -226,7 +234,7 @@ ${userPromptText}`,
         let contents = "console.log('a bridge without the title generator');\n";
         let (_dir, path) = entrypoint_with(contents);
 
-        let error = apply_bridge_patches("codex-acp", "1.10.0", &path).unwrap_err();
+        let error = apply_bridge_patches("codex-acp", "2.13.0", &path).unwrap_err();
 
         assert!(error.contains("release-title-thread"), "{error}");
         assert!(error.contains("found 0 times"), "{error}");
@@ -235,11 +243,10 @@ ${userPromptText}`,
 
     #[test]
     fn an_ambiguous_anchor_changes_nothing() {
-        let contents =
-            format!("{CODEX_ACP_1_10_0_TITLE_GENERATOR}{CODEX_ACP_1_10_0_TITLE_GENERATOR}");
+        let contents = format!("{CODEX_ACP_TITLE_GENERATOR}{CODEX_ACP_TITLE_GENERATOR}");
         let (_dir, path) = entrypoint_with(&contents);
 
-        let error = apply_bridge_patches("codex-acp", "1.10.0", &path).unwrap_err();
+        let error = apply_bridge_patches("codex-acp", "2.13.0", &path).unwrap_err();
 
         assert!(error.contains("found 2 times"), "{error}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
@@ -247,11 +254,11 @@ ${userPromptText}`,
 
     #[test]
     fn a_second_application_is_refused_rather_than_doubled() {
-        let (_dir, path) = entrypoint_with(CODEX_ACP_1_10_0_TITLE_GENERATOR);
-        apply_bridge_patches("codex-acp", "1.10.0", &path).expect("first application");
+        let (_dir, path) = entrypoint_with(CODEX_ACP_TITLE_GENERATOR);
+        apply_bridge_patches("codex-acp", "2.13.0", &path).expect("first application");
         let once = std::fs::read_to_string(&path).unwrap();
 
-        let error = apply_bridge_patches("codex-acp", "1.10.0", &path).unwrap_err();
+        let error = apply_bridge_patches("codex-acp", "2.13.0", &path).unwrap_err();
 
         assert!(error.contains("found 0 times"), "{error}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), once);
@@ -261,7 +268,7 @@ ${userPromptText}`,
     fn a_missing_entrypoint_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let error =
-            apply_bridge_patches("codex-acp", "1.10.0", &dir.path().join("index.js")).unwrap_err();
+            apply_bridge_patches("codex-acp", "2.13.0", &dir.path().join("index.js")).unwrap_err();
         assert!(error.starts_with("read "), "{error}");
     }
 }
